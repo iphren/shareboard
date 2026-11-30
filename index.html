@@ -12,34 +12,45 @@
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
   main { max-width: 640px; margin: 0 auto; padding: 24px 16px; }
-  h1 { font-size: 1.4rem; margin: 0 0 16px; }
   textarea { display: block; width: 100%; min-height: 40vh; padding: 12px; resize: vertical; font: .95rem/1.4 ui-monospace, monospace; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
-  button { font: inherit; padding: 8px 16px; border: 1px solid var(--accent); border-radius: 8px; background: var(--accent); color: #fff; cursor: pointer; }
-  .row { display: flex; gap: 8px; align-items: center; justify-content: space-between; margin-top: 12px; }
-  #status { color: var(--muted); font-size: .9rem; }
+  button { display: inline-grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 50%; background: var(--accent); color: #fff; cursor: pointer; }
+  svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .row { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; }
+  #status { display: grid; place-items: center; width: 44px; height: 44px; color: var(--muted); }
+  #status[data-state="offline"], #status[data-state="error"] { color: #dc2626; }
+  #status[data-state="busy"] svg, #status[data-state="loading"] svg { animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
   #images { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; list-style: none; margin: 24px 0 0; padding: 0; }
-  #images li { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
-  #images img { display: block; width: 100%; height: 130px; object-fit: contain; }
-  #images .row { margin-top: 8px; }
-  #images button { padding: 6px 12px; }
-  button.secondary { background: transparent; border-color: var(--line); color: inherit; }
-  dialog { max-width: min(95vw, 900px); background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 8px; }
-  dialog img { display: block; max-width: 100%; max-height: 65vh; margin: 0 auto 12px; }
+  #images li { position: relative; overflow: hidden; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+  #images img { display: block; width: 100%; height: 160px; object-fit: contain; }
+  /* Always visible, since touch screens have no hover. */
+  #images button { position: absolute; bottom: 8px; background: rgba(0, 0, 0, .65); box-shadow: 0 0 0 1px rgba(255, 255, 255, .4); }
+  #images button.delete { left: 8px; }
+  #images button.copy { right: 8px; }
+  dialog { max-width: min(95vw, 900px); padding: 12px; text-align: center; background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 8px; }
+  dialog img { display: block; max-width: 100%; max-height: 75vh; margin: 0 auto 12px; }
 </style>
 </head>
 <body>
+<svg hidden>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-spinner" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9"/></symbol>
+  <symbol id="i-offline" viewBox="0 0 24 24"><path d="M7 18a4.5 4.5 0 0 1-.5-9 6 6 0 0 1 11.3 1.5A3.8 3.8 0 0 1 17.5 18zM3 3l18 18"/></symbol>
+  <symbol id="i-error" viewBox="0 0 24 24"><path d="M12 3l10 18H2zM12 10v5M12 18v.01"/></symbol>
+</svg>
 <main>
-  <h1>Shareboard</h1>
-  <textarea id="input" aria-label="Shared text" placeholder="Paste or type text here. Pasted images appear below." readonly></textarea>
+  <textarea id="input" aria-label="Shared text" readonly></textarea>
   <div class="row">
-    <span id="status" role="status">Loading…</span>
-    <button id="copy">Copy</button>
+    <span id="status" role="status"></span>
+    <button id="copy" aria-label="Copy text"></button>
   </div>
   <ul id="images" aria-label="Shared images"></ul>
   <dialog id="manual">
     <img alt="Image to copy">
-    <p>Right-click or long-press the image and choose to copy it. One-click image copying needs HTTPS.</p>
-    <form method="dialog"><button>Close</button></form>
+    <form method="dialog"><button id="close" aria-label="Close"></button></form>
   </dialog>
 </main>
 <script>
@@ -54,7 +65,28 @@
   let events = null;
   let lastHeard = 0;
 
-  function say(message) { status.textContent = message; }
+  // The app shows no text: icons convey state, and labels are for screen readers only.
+  function setIcon(element, name) {
+    element.innerHTML = `<svg aria-hidden="true"><use href="#i-${name}"/></svg>`;
+  }
+
+  const states = { loading: "spinner", busy: "spinner", ok: "check", offline: "offline", error: "error" };
+  function say(state, label) {
+    if (status.dataset.state === state && status.getAttribute("aria-label") === label) return;
+    status.dataset.state = state;
+    status.setAttribute("aria-label", label);
+    setIcon(status, states[state]);
+  }
+
+  // Briefly turn a copy button into a tick.
+  function copied(b) {
+    setIcon(b, "check");
+    setTimeout(() => setIcon(b, "copy"), 1500);
+  }
+
+  setIcon(copyButton, "copy");
+  setIcon(document.getElementById("close"), "close");
+  say("loading", "Loading");
   const dirty = () => input.value !== synced;
 
   // Replace the text with another device's version, keeping the cursor in place.
@@ -74,7 +106,7 @@
     synced = text;
     syncedVersion = latest.version;
     input.readOnly = false;
-    say("Synced");
+    say("ok", "Synced");
   }
 
   async function save() {
@@ -85,7 +117,7 @@
     const abort = new AbortController();
     const timeout = setTimeout(() => abort.abort(), 10000);
     let ok = false;
-    say("Saving…");
+    const slow = setTimeout(() => say("busy", "Saving"), 300);
     try {
       const res = await fetch("/api/text", {
         method: "PUT",
@@ -100,11 +132,12 @@
       synced = text;
       syncedVersion = data.version;
       ok = true;
-      say("Saved");
+      say("ok", "Saved");
     } catch (e) {
-      say("Not saved: " + e.message);
+      say("offline", "Not saved: " + e.message);
     } finally {
       clearTimeout(timeout);
+      clearTimeout(slow);
       saving = false;
     }
     // Failed saves are retried by the timer below.
@@ -124,9 +157,9 @@
     };
     events.addEventListener("ping", () => {
       lastHeard = Date.now();
-      if (!dirty()) say("Synced");
+      if (!dirty()) say("ok", "Synced");
     });
-    events.onerror = () => { if (!dirty()) say("Reconnecting…"); };
+    events.onerror = () => { if (!dirty()) say("offline", "Reconnecting"); };
   }
 
   function disconnect() {
@@ -155,18 +188,19 @@
   copyButton.addEventListener("click", async () => {
     try {
       await copy(input.value);
-      copyButton.textContent = "Copied";
-      setTimeout(() => copyButton.textContent = "Copy", 1500);
-    } catch (e) { say("Copy failed: " + e.message); }
+      copied(copyButton);
+    } catch (e) { say("error", "Copy failed: " + e.message); }
   });
 
   const gallery = document.getElementById("images");
   const manual = document.getElementById("manual");
   const thumbnails = new Map();
 
-  function button(label, onClick) {
+  function button(icon, label, onClick) {
     const b = document.createElement("button");
-    b.textContent = label;
+    b.className = icon === "trash" ? "delete" : icon;
+    b.setAttribute("aria-label", label);
+    setIcon(b, icon);
     b.addEventListener("click", () => onClick(b));
     return b;
   }
@@ -189,10 +223,9 @@
       try {
         // Safari needs write() called during the click, so pass it a promise.
         await navigator.clipboard.write([new ClipboardItem({ "image/png": toPng(url) })]);
-        b.textContent = "Copied";
-        setTimeout(() => b.textContent = "Copy", 1500);
+        copied(b);
         return;
-      } catch (e) { say("Copy failed: " + e.message); }
+      } catch (e) { say("error", "Copy failed: " + e.message); }
     }
     manual.querySelector("img").src = url;
     manual.showModal();
@@ -203,7 +236,7 @@
       const res = await fetch("/api/images/" + name, { method: "DELETE" });
       // Not found means another device already deleted it.
       if (!res.ok && res.status !== 404) throw new Error(res.statusText);
-    } catch (e) { say("Delete failed: " + e.message); }
+    } catch (e) { say("error", "Delete failed: " + e.message); }
   }
 
   function thumbnail(name) {
@@ -216,12 +249,9 @@
     img.src = url;
     img.alt = "Shared image";
     link.append(img);
-    const remove = button("Delete", () => deleteImage(name));
-    remove.className = "secondary";
-    const row = document.createElement("div");
-    row.className = "row";
-    row.append(remove, button("Copy", b => copyImage(url, b)));
-    li.append(link, row);
+    li.append(link,
+      button("trash", "Delete image", () => deleteImage(name)),
+      button("copy", "Copy image", b => copyImage(url, b)));
     return li;
   }
 
@@ -240,14 +270,14 @@
   }
 
   async function upload(file) {
-    say("Uploading image…");
+    say("busy", "Uploading image");
     try {
       if (file.size > 20 * 1024 * 1024) throw new Error("image is over 20 MB");
       const res = await fetch("/api/images", { method: "POST", headers: { "Content-Type": file.type }, body: file });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || res.statusText);
-      say("Image added");
-    } catch (e) { say("Image not added: " + e.message); }
+      say("ok", "Image added");
+    } catch (e) { say("error", "Image not added: " + e.message); }
   }
 
   document.addEventListener("paste", e => {
