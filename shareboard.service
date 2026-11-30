@@ -1,0 +1,10 @@
+[Unit]
+Description=Shareboard
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/env python3 %h/github/shareboard/server.py
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

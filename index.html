@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shareboard</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f5f5f4; --card: #fff; --text: #1c1917; --muted: #78716c; --line: #e7e5e4; --accent: #2563eb; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #171514; --card: #24211f; --text: #f5f5f4; --muted: #a8a29e; --line: #3a3532; --accent: #3b82f6; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 640px; margin: 0 auto; padding: 24px 16px; }
+  h1 { font-size: 1.4rem; margin: 0 0 16px; }
+  textarea { display: block; width: 100%; min-height: 40vh; padding: 12px; resize: vertical; font: .95rem/1.4 ui-monospace, monospace; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+  button { font: inherit; padding: 8px 16px; border: 1px solid var(--accent); border-radius: 8px; background: var(--accent); color: #fff; cursor: pointer; }
+  .row { display: flex; gap: 8px; align-items: center; justify-content: space-between; margin-top: 12px; }
+  #status { color: var(--muted); font-size: .9rem; }
+  #images { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; list-style: none; margin: 24px 0 0; padding: 0; }
+  #images li { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+  #images img { display: block; width: 100%; height: 130px; object-fit: contain; }
+  #images .row { margin-top: 8px; }
+  #images button { padding: 6px 12px; }
+  button.secondary { background: transparent; border-color: var(--line); color: inherit; }
+  dialog { max-width: min(95vw, 900px); background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 8px; }
+  dialog img { display: block; max-width: 100%; max-height: 65vh; margin: 0 auto 12px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Shareboard</h1>
+  <textarea id="input" aria-label="Shared text" placeholder="Paste or type text here. Pasted images appear below." readonly></textarea>
+  <div class="row">
+    <span id="status" role="status">Loading…</span>
+    <button id="copy">Copy</button>
+  </div>
+  <ul id="images" aria-label="Shared images"></ul>
+  <dialog id="manual">
+    <img alt="Image to copy">
+    <p>Right-click or long-press the image and choose to copy it. One-click image copying needs HTTPS.</p>
+    <form method="dialog"><button>Close</button></form>
+  </dialog>
+</main>
+<script>
+  const input = document.getElementById("input");
+  const copyButton = document.getElementById("copy");
+  const status = document.getElementById("status");
+  let synced = "";        // last text known to match the server
+  let syncedVersion = 0;
+  let latest = null;      // newest version pushed by the server
+  let saving = false;     // one save at a time, so they can't arrive out of order
+  let composing = false;
+  let events = null;
+  let lastHeard = 0;
+
+  function say(message) { status.textContent = message; }
+  const dirty = () => input.value !== synced;
+
+  // Replace the text with another device's version, keeping the cursor in place.
+  function show(text) {
+    const { selectionStart, selectionEnd, scrollTop } = input;
+    input.value = text;
+    if (document.activeElement === input) input.setSelectionRange(selectionStart, selectionEnd);
+    input.scrollTop = scrollTop;
+  }
+
+  // Show the server's text, unless that would clobber edits not yet saved.
+  function apply() {
+    if (!latest || latest.version <= syncedVersion || composing || saving) return;
+    if (!input.readOnly && dirty()) return;
+    const text = latest.text.replace(/\r\n?/g, "\n");
+    if (text !== input.value) show(text);
+    synced = text;
+    syncedVersion = latest.version;
+    input.readOnly = false;
+    say("Synced");
+  }
+
+  async function save() {
+    if (input.readOnly || saving || composing || !dirty()) return;
+    saving = true;
+    const text = input.value;
+    const body = JSON.stringify({ text });
+    const abort = new AbortController();
+    const timeout = setTimeout(() => abort.abort(), 10000);
+    let ok = false;
+    say("Saving…");
+    try {
+      const res = await fetch("/api/text", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body,
+        signal: abort.signal,
+        // Lets the request finish if the page is closed, but only for small bodies.
+        keepalive: new Blob([body]).size < 60000
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || res.statusText);
+      synced = text;
+      syncedVersion = data.version;
+      ok = true;
+      say("Saved");
+    } catch (e) {
+      say("Not saved: " + e.message);
+    } finally {
+      clearTimeout(timeout);
+      saving = false;
+    }
+    // Failed saves are retried by the timer below.
+    if (ok) { apply(); save(); }
+  }
+
+  // The server pushes every change down this connection.
+  function connect() {
+    if (events) events.close();
+    lastHeard = Date.now();
+    events = new EventSource("/api/events");
+    events.onmessage = e => {
+      lastHeard = Date.now();
+      latest = JSON.parse(e.data);
+      showImages(latest.images);
+      apply();
+    };
+    events.addEventListener("ping", () => {
+      lastHeard = Date.now();
+      if (!dirty()) say("Synced");
+    });
+    events.onerror = () => { if (!dirty()) say("Reconnecting…"); };
+  }
+
+  function disconnect() {
+    if (events) events.close();
+    events = null;
+  }
+
+  // navigator.clipboard only exists on HTTPS or localhost, so fall back for plain HTTP.
+  async function copy(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text);
+    }
+    const box = document.createElement("textarea");
+    box.value = text;
+    box.readOnly = true;
+    box.style.position = "fixed";
+    box.style.opacity = "0";
+    document.body.appendChild(box);
+    box.select();
+    box.setSelectionRange(0, text.length);
+    const ok = document.execCommand("copy");
+    box.remove();
+    if (!ok) throw new Error("copy blocked, select the text instead");
+  }
+
+  copyButton.addEventListener("click", async () => {
+    try {
+      await copy(input.value);
+      copyButton.textContent = "Copied";
+      setTimeout(() => copyButton.textContent = "Copy", 1500);
+    } catch (e) { say("Copy failed: " + e.message); }
+  });
+
+  const gallery = document.getElementById("images");
+  const manual = document.getElementById("manual");
+  const thumbnails = new Map();
+
+  function button(label, onClick) {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.addEventListener("click", () => onClick(b));
+    return b;
+  }
+
+  // Browsers only accept PNG on the clipboard.
+  async function toPng(url) {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    canvas.getContext("2d").drawImage(img, 0, 0);
+    return new Promise((resolve, reject) =>
+      canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("couldn't convert image")), "image/png"));
+  }
+
+  async function copyImage(url, b) {
+    if (window.isSecureContext && navigator.clipboard && navigator.clipboard.write && window.ClipboardItem) {
+      try {
+        // Safari needs write() called during the click, so pass it a promise.
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": toPng(url) })]);
+        b.textContent = "Copied";
+        setTimeout(() => b.textContent = "Copy", 1500);
+        return;
+      } catch (e) { say("Copy failed: " + e.message); }
+    }
+    manual.querySelector("img").src = url;
+    manual.showModal();
+  }
+
+  async function deleteImage(name) {
+    try {
+      const res = await fetch("/api/images/" + name, { method: "DELETE" });
+      // Not found means another device already deleted it.
+      if (!res.ok && res.status !== 404) throw new Error(res.statusText);
+    } catch (e) { say("Delete failed: " + e.message); }
+  }
+
+  function thumbnail(name) {
+    const url = "/api/images/" + name;
+    const li = document.createElement("li");
+    const link = document.createElement("a");
+    link.href = url;
+    link.target = "_blank";
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = "Shared image";
+    link.append(img);
+    const remove = button("Delete", () => deleteImage(name));
+    remove.className = "secondary";
+    const row = document.createElement("div");
+    row.className = "row";
+    row.append(remove, button("Copy", b => copyImage(url, b)));
+    li.append(link, row);
+    return li;
+  }
+
+  // Add and remove only what changed, so existing thumbnails don't reload.
+  function showImages(names) {
+    for (const [name, li] of thumbnails) {
+      if (!names.includes(name)) { li.remove(); thumbnails.delete(name); }
+    }
+    names.forEach((name, i) => {
+      if (!thumbnails.has(name)) {
+        const li = thumbnail(name);
+        thumbnails.set(name, li);
+        gallery.insertBefore(li, gallery.children[i] || null);
+      }
+    });
+  }
+
+  async function upload(file) {
+    say("Uploading image…");
+    try {
+      if (file.size > 20 * 1024 * 1024) throw new Error("image is over 20 MB");
+      const res = await fetch("/api/images", { method: "POST", headers: { "Content-Type": file.type }, body: file });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || res.statusText);
+      say("Image added");
+    } catch (e) { say("Image not added: " + e.message); }
+  }
+
+  document.addEventListener("paste", e => {
+    const data = e.clipboardData;
+    // If there's text too (e.g. copied spreadsheet cells), paste it as text.
+    if (!data || data.getData("text/plain")) return;
+    const files = Array.from(data.items)
+      .filter(item => item.kind === "file" && item.type.startsWith("image/"))
+      .map(item => item.getAsFile())
+      .filter(Boolean);
+    if (!files.length) return;
+    e.preventDefault();
+    files.forEach(upload);
+  });
+
+  input.addEventListener("input", save);
+  input.addEventListener("compositionstart", () => composing = true);
+  input.addEventListener("compositionend", () => { composing = false; save(); apply(); });
+  // Hidden pages disconnect (browsers limit open connections) and catch up on return.
+  document.addEventListener("visibilitychange", () => {
+    save();
+    if (document.hidden) disconnect();
+    else connect();
+  });
+  setInterval(() => {
+    save();
+    // Reconnect if the connection silently died (pings arrive every 15 seconds).
+    if (!document.hidden && (!events || events.readyState === EventSource.CLOSED || Date.now() - lastHeard > 40000)) connect();
+  }, 2000);
+  if (!document.hidden) connect();
+</script>
+</body>
+</html>
